@@ -65,6 +65,31 @@ describe.skipIf(process.env.INTEGRATION_TEST)("replicateSupabase", () => {
           modified: "timestamp",
           primaryKeyValue: "pkv",
         }
+        expectPull({ modifiedAt: "timestamp", idAfter: "pkv" }).thenReturn([])
+        expectPull({ modifiedAfter: "timestamp" }).thenReturn(createHumans(1))
+        await replication({ pull: { initialCheckpoint: checkpoint } })
+
+        expect(await rxdbContents()).toEqual([
+          { id: "1", name: "Human 1", age: 11, modified_at: "2023-1" },
+        ])
+      })
+
+      it("sends a numeric primary key value unquoted", async () => {
+        const checkpoint: SupabaseReplicationCheckpoint = {
+          modified: "timestamp",
+          primaryKeyValue: 5,
+        }
+        expectPull({ modifiedAt: "timestamp", idAfter: 5 }).thenReturn([])
+        expectPull({ modifiedAfter: "timestamp" }).thenReturn([])
+        await replication({ pull: { initialCheckpoint: checkpoint } })
+      })
+
+      it("skips the group request after a short page", async () => {
+        const checkpoint: SupabaseReplicationCheckpoint = {
+          modified: "timestamp",
+          primaryKeyValue: "pkv",
+          resumeInGroup: false,
+        }
         expectPull({ modifiedAfter: "timestamp" }).thenReturn(createHumans(1))
         await replication({ pull: { initialCheckpoint: checkpoint } })
 
@@ -92,14 +117,51 @@ describe.skipIf(process.env.INTEGRATION_TEST)("replicateSupabase", () => {
           modifiedAfter: createHuman(index).modified_at,
         })
 
+        const groupOfHuman = (index: number) => ({
+          limit: BATCH_SIZE,
+          modifiedAt: createHuman(index).modified_at,
+          idAfter: index,
+        })
+
         // Expect three queries
         expectPull({ limit: BATCH_SIZE }).thenReturn(humans.slice(0, BATCH_SIZE))
+        expectPull(groupOfHuman(BATCH_SIZE)).thenReturn([])
         expectPull(afterHuman(BATCH_SIZE)).thenReturn(humans.slice(BATCH_SIZE, BATCH_SIZE * 2))
+        expectPull(groupOfHuman(BATCH_SIZE * 2)).thenReturn([])
         expectPull(afterHuman(BATCH_SIZE * 2)).thenReturn(humans.slice(BATCH_SIZE * 2))
 
         await replication({ pull: { batchSize: BATCH_SIZE } })
 
         expect(await rxdbContents()).toHaveLength(humans.length)
+      })
+    })
+
+    describe("with a page ending inside a tied group", () => {
+      it("pulls the rest of the group, then tops up", async () => {
+        const BATCH_SIZE = 3
+        const humans = createHumans(6).map((human) => ({
+          ...human,
+          modified_at: human.id === "6" ? "2023-2" : "2023-1",
+        }))
+
+        expectPull({ limit: BATCH_SIZE }).thenReturn(humans.slice(0, 3))
+        expectPull({ limit: BATCH_SIZE, modifiedAt: "2023-1", idAfter: "3" }).thenReturn(
+          humans.slice(3, 5),
+        )
+        expectPull({ limit: 1, modifiedAfter: "2023-1" }).thenReturn(humans.slice(5))
+        expectPull({ limit: BATCH_SIZE, modifiedAt: "2023-2", idAfter: "6" }).thenReturn([])
+        expectPull({ limit: BATCH_SIZE, modifiedAfter: "2023-2" }).thenReturn([])
+
+        await replication({ pull: { batchSize: BATCH_SIZE } })
+
+        expect((await rxdbContents()).map((human) => human.id)).toEqual([
+          "1",
+          "2",
+          "3",
+          "4",
+          "5",
+          "6",
+        ])
       })
     })
 
@@ -560,6 +622,8 @@ describe.skipIf(process.env.INTEGRATION_TEST)("replicateSupabase", () => {
     options: {
       limit?: number
       modifiedAfter?: string
+      modifiedAt?: string
+      idAfter?: string | number
       modifiedField?: string
       fetchDeleted?: boolean
       filters?: [string, string][]
@@ -569,10 +633,16 @@ describe.skipIf(process.env.INTEGRATION_TEST)("replicateSupabase", () => {
     const params: [string, string][] = [["select", "*"]]
     if (!options.fetchDeleted) params.push(["is_deleted", "eq.false"])
     params.push(...(options.filters || []))
-    if (options.modifiedAfter !== undefined) {
-      params.push(["or", `(${modifiedField}.gt.${JSON.stringify(options.modifiedAfter)})`])
+    if (options.modifiedAt !== undefined) {
+      params.push([modifiedField, `eq.${options.modifiedAt}`])
+      params.push(["id", `gt.${options.idAfter}`])
+      params.push(["order", "id.asc"])
+    } else {
+      if (options.modifiedAfter !== undefined) {
+        params.push([modifiedField, `gt.${options.modifiedAfter}`])
+      }
+      params.push(["order", `${modifiedField}.asc,id.asc`])
     }
-    params.push(["order", `${modifiedField}.asc,id.asc`])
     params.push(["limit", `${options.limit || 1000}`])
     const query = new URLSearchParams(params).toString()
     return supabaseMock.expectQuery(`Pull query ${query}`, { table: "humans", params: query })

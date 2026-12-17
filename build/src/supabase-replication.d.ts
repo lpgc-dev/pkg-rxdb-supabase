@@ -85,6 +85,7 @@ export type SupabaseReplicationOptions<RxDocType> = {
 export interface SupabaseReplicationCheckpoint {
     modified: string;
     primaryKeyValue: string | number;
+    resumeInGroup?: boolean;
 }
 /**
  * Replicates the local RxDB database with the given Supabase client.
@@ -103,6 +104,7 @@ export declare class SupabaseReplication<RxDocType> extends RxReplicationState<R
     start(): Promise<void>;
     cancel(): Promise<any>;
     private getCurrentCollectionColumnNames;
+    private pullQuery;
     /**
      * Pulls all changes since the last checkpoint from supabase.
      */
