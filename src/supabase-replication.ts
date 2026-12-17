@@ -127,6 +127,7 @@ export type SupabaseReplicationOptions<RxDocType> = {
 export interface SupabaseReplicationCheckpoint {
   modified: string
   primaryKeyValue: string | number
+  resumeInGroup?: boolean
 }
 
 /**
@@ -212,6 +213,61 @@ export class SupabaseReplication<RxDocType> extends RxReplicationState<
     )
   }
 
+  private pullQuery() {
+    const fetchOptions = this.options.pull?.fetchOptions || {}
+    let query = this.options.supabaseClient.from(this.table).select("*")
+
+    // Apply filter for deleted items if not fetching deleted
+    if (!fetchOptions.fetchDeleted) {
+      query = query.eq("is_deleted", false)
+    }
+
+    // Apply additional query parameters
+    if (fetchOptions.queryParams?.length) {
+      fetchOptions.queryParams.forEach(({ field, value, opType }) => {
+        if (value === undefined || value === null) return
+
+        switch (opType) {
+          case "is":
+            query = query.is(field, value)
+            break
+          case "cs":
+            query = query.contains(field, `{"${value}"}`)
+            break
+          case "json_cs":
+            query = query.contains(field, value)
+            break
+          case "or":
+            if (Array.isArray(value)) {
+              query = query.in(field, value)
+            } else {
+              query = query.eq(field, value)
+            }
+            break
+          case "not_eq":
+            query = query.neq(field, value)
+            break
+          case "between":
+            if (value && value.from && value.to) {
+              query = query.gte(field, value.from).lte(field, value.to)
+            }
+            break
+          case "gt":
+            query = query.gt(field, value)
+            break
+          case "lt":
+            query = query.lt(field, value)
+            break
+          default:
+            query = query.eq(field, value)
+        }
+      })
+    }
+
+    // console.log("PKG-RXDB-SUPABASE QUERY after fetchData:", query)
+    return query
+  }
+
   /**
    * Pulls all changes since the last checkpoint from supabase.
    */
@@ -220,67 +276,38 @@ export class SupabaseReplication<RxDocType> extends RxReplicationState<
     batchSize: number,
   ): Promise<ReplicationPullHandlerResult<RxDocType, SupabaseReplicationCheckpoint>> {
     try {
-      const fetchOptions = this.options.pull?.fetchOptions || {}
-      let query = this.options.supabaseClient.from(this.table).select("*")
-
-      // Apply filter for deleted items if not fetching deleted
-      if (!fetchOptions.fetchDeleted) {
-        query = query.eq("is_deleted", false)
-      }
-
-      // Apply additional query parameters
-      if (fetchOptions.queryParams?.length) {
-        fetchOptions.queryParams.forEach(({ field, value, opType }) => {
-          if (value === undefined || value === null) return
-
-          switch (opType) {
-            case "is":
-              query = query.is(field, value)
-              break
-            case "cs":
-              query = query.contains(field, `{"${value}"}`)
-              break
-            case "json_cs":
-              query = query.contains(field, value)
-              break
-            case "or":
-              if (Array.isArray(value)) {
-                query = query.in(field, value)
-              } else {
-                query = query.eq(field, value)
-              }
-              break
-            case "not_eq":
-              query = query.neq(field, value)
-              break
-            case "between":
-              if (value && value.from && value.to) {
-                query = query.gte(field, value.from).lte(field, value.to)
-              }
-              break
-            case "gt":
-              query = query.gt(field, value)
-              break
-            case "lt":
-              query = query.lt(field, value)
-              break
-            default:
-              query = query.eq(field, value)
-          }
-        })
-      }
-
-      // console.log("PKG-RXDB-SUPABASE QUERY after fetchData:", query)
-      if (lastPulledCheckpoint && lastPulledCheckpoint.modified) {
+      const { modified, primaryKeyValue, resumeInGroup } = lastPulledCheckpoint
+      let data: any[] = []
+      if (modified) {
         // Construct the PostgREST query for the following condition:
-        const lastModified = JSON.stringify(lastPulledCheckpoint.modified)
-        const isNewer = `${this.lastModifiedFieldName}.gt.${lastModified}`
-        // This has tiebreaking by primary key if last modified is same, but that will not usually work for us as we use UUIDs
-        // WHERE _modified > lastModified
-        query = query.or(`${isNewer}`)
-        // query = query.or(`${isNewer},and(${isSameAge},${this.primaryKey}.neq.${lastPrimaryKey})`)
+        const hasPrimaryKeyValue =
+          primaryKeyValue !== undefined && primaryKeyValue !== null && primaryKeyValue !== ""
+        if (resumeInGroup !== false && hasPrimaryKeyValue) {
+          const group = await this.pullQuery()
+            .eq(this.lastModifiedFieldName, modified)
+            .gt(this.primaryKey, primaryKeyValue)
+            .order(this.primaryKey)
+            .limit(batchSize)
+          if (group.error) throw group.error
+          data = group.data || []
+        }
+        if (data.length < batchSize) {
+          const topUp = await this.pullQuery()
+            .gt(this.lastModifiedFieldName, modified)
+            .order(this.lastModifiedFieldName)
+            .order(this.primaryKey)
+            .limit(batchSize - data.length)
+          if (topUp.error) throw topUp.error
+          data = data.concat(topUp.data || [])
+        }
+      } else {
+        const page = await this.pullQuery()
+          .order(this.lastModifiedFieldName)
+          .order(this.primaryKey)
+          .limit(batchSize)
+        if (page.error) throw page.error
+        data = page.data || []
       }
-      query = query.order(this.lastModifiedFieldName).order(this.primaryKey).limit(batchSize)
       // console.log("PKG-RXDB-SUPABASE PROPERTIES :", this.getCurrentCollectionColumnNames())
       // console.log(
       //   "PKG-RXDB-SUPABASE : Pulling changes since",
@@ -288,16 +315,14 @@ export class SupabaseReplication<RxDocType> extends RxReplicationState<
       //   "with query",
       //   (query as any)["url"].toString(),
       // )
-      const { data, error } = await query
-      if (error) throw error
-      if (!data || data.length === 0) {
+      if (data.length === 0) {
         return {
           checkpoint: lastPulledCheckpoint,
           documents: [],
         }
       } else {
         const documents = data.map(this.rowToRxDoc.bind(this))
-        const checkpoint = this.rowToCheckpoint(data[data.length - 1])
+        const checkpoint = this.rowToCheckpoint(data[data.length - 1], data.length === batchSize)
         return {
           checkpoint,
           documents,
@@ -384,7 +409,7 @@ export class SupabaseReplication<RxDocType> extends RxReplicationState<
           if (payload.eventType === "DELETE" || !payload.new) return // Should have set _deleted field already
           //console.debug('Realtime event received:', payload)
           this.realtimeChanges.next({
-            checkpoint: this.rowToCheckpoint(payload.new),
+            checkpoint: this.rowToCheckpoint(payload.new, true),
             documents: [this.rowToRxDoc(payload.new)],
           })
         },
@@ -423,10 +448,11 @@ export class SupabaseReplication<RxDocType> extends RxReplicationState<
     return row as WithDeleted<RxDocType>
   }
 
-  private rowToCheckpoint(row: any): SupabaseReplicationCheckpoint {
+  private rowToCheckpoint(row: any, resumeInGroup: boolean): SupabaseReplicationCheckpoint {
     return {
       modified: row[this.lastModifiedFieldName],
       primaryKeyValue: row[this.primaryKey],
+      resumeInGroup,
     }
   }
 }

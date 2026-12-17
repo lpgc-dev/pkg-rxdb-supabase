@@ -62,73 +62,89 @@ class SupabaseReplication extends RxReplicationState {
       (name) => !name.startsWith("_")
     );
   }
+  pullQuery() {
+    const fetchOptions = this.options.pull?.fetchOptions || {};
+    let query = this.options.supabaseClient.from(this.table).select("*");
+    if (!fetchOptions.fetchDeleted) {
+      query = query.eq("is_deleted", false);
+    }
+    if (fetchOptions.queryParams?.length) {
+      fetchOptions.queryParams.forEach(({ field, value, opType }) => {
+        if (value === void 0 || value === null)
+          return;
+        switch (opType) {
+          case "is":
+            query = query.is(field, value);
+            break;
+          case "cs":
+            query = query.contains(field, `{"${value}"}`);
+            break;
+          case "json_cs":
+            query = query.contains(field, value);
+            break;
+          case "or":
+            if (Array.isArray(value)) {
+              query = query.in(field, value);
+            } else {
+              query = query.eq(field, value);
+            }
+            break;
+          case "not_eq":
+            query = query.neq(field, value);
+            break;
+          case "between":
+            if (value && value.from && value.to) {
+              query = query.gte(field, value.from).lte(field, value.to);
+            }
+            break;
+          case "gt":
+            query = query.gt(field, value);
+            break;
+          case "lt":
+            query = query.lt(field, value);
+            break;
+          default:
+            query = query.eq(field, value);
+        }
+      });
+    }
+    return query;
+  }
   /**
    * Pulls all changes since the last checkpoint from supabase.
    */
   async pullHandler(lastPulledCheckpoint, batchSize) {
     try {
-      const fetchOptions = this.options.pull?.fetchOptions || {};
-      let query = this.options.supabaseClient.from(this.table).select("*");
-      if (!fetchOptions.fetchDeleted) {
-        query = query.eq("is_deleted", false);
+      const { modified, primaryKeyValue, resumeInGroup } = lastPulledCheckpoint;
+      let data = [];
+      if (modified) {
+        const hasPrimaryKeyValue = primaryKeyValue !== void 0 && primaryKeyValue !== null && primaryKeyValue !== "";
+        if (resumeInGroup !== false && hasPrimaryKeyValue) {
+          const group = await this.pullQuery().eq(this.lastModifiedFieldName, modified).gt(this.primaryKey, primaryKeyValue).order(this.primaryKey).limit(batchSize);
+          if (group.error)
+            throw group.error;
+          data = group.data || [];
+        }
+        if (data.length < batchSize) {
+          const topUp = await this.pullQuery().gt(this.lastModifiedFieldName, modified).order(this.lastModifiedFieldName).order(this.primaryKey).limit(batchSize - data.length);
+          if (topUp.error)
+            throw topUp.error;
+          data = data.concat(topUp.data || []);
+        }
+      } else {
+        const page = await this.pullQuery().order(this.lastModifiedFieldName).order(this.primaryKey).limit(batchSize);
+        if (page.error)
+          throw page.error;
+        data = page.data || [];
       }
-      if (fetchOptions.queryParams?.length) {
-        fetchOptions.queryParams.forEach(({ field, value, opType }) => {
-          if (value === void 0 || value === null)
-            return;
-          switch (opType) {
-            case "is":
-              query = query.is(field, value);
-              break;
-            case "cs":
-              query = query.contains(field, `{"${value}"}`);
-              break;
-            case "json_cs":
-              query = query.contains(field, value);
-              break;
-            case "or":
-              if (Array.isArray(value)) {
-                query = query.in(field, value);
-              } else {
-                query = query.eq(field, value);
-              }
-              break;
-            case "not_eq":
-              query = query.neq(field, value);
-              break;
-            case "between":
-              if (value && value.from && value.to) {
-                query = query.gte(field, value.from).lte(field, value.to);
-              }
-              break;
-            case "gt":
-              query = query.gt(field, value);
-              break;
-            case "lt":
-              query = query.lt(field, value);
-              break;
-            default:
-              query = query.eq(field, value);
-          }
-        });
-      }
-      if (lastPulledCheckpoint && lastPulledCheckpoint.modified) {
-        const lastModified = JSON.stringify(lastPulledCheckpoint.modified);
-        const isNewer = `${this.lastModifiedFieldName}.gt.${lastModified}`;
-        query = query.or(`${isNewer}`);
-      }
-      query = query.order(this.lastModifiedFieldName).order(this.primaryKey).limit(batchSize);
-      const { data, error } = await query;
-      if (error)
-        throw error;
-      if (!data || data.length === 0) {
+      if (data.length === 0) {
         return {
           checkpoint: lastPulledCheckpoint,
           documents: []
         };
       } else {
         const documents = data.map(this.rowToRxDoc.bind(this));
-        const checkpoint = this.rowToCheckpoint(data[data.length - 1]);
+        const checkpoint = this.rowToCheckpoint(data[data.length - 1], data.length === batchSize);
         return {
           checkpoint,
           documents
@@ -196,7 +212,7 @@ class SupabaseReplication extends RxReplicationState {
         if (payload.eventType === "DELETE" || !payload.new)
           return;
         this.realtimeChanges.next({
-          checkpoint: this.rowToCheckpoint(payload.new),
+          checkpoint: this.rowToCheckpoint(payload.new, true),
           documents: [this.rowToRxDoc(payload.new)]
         });
       }
@@ -224,10 +240,11 @@ class SupabaseReplication extends RxReplicationState {
     });
     return row;
   }
-  rowToCheckpoint(row) {
+  rowToCheckpoint(row, resumeInGroup) {
     return {
       modified: row[this.lastModifiedFieldName],
-      primaryKeyValue: row[this.primaryKey]
+      primaryKeyValue: row[this.primaryKey],
+      resumeInGroup
     };
   }
 }

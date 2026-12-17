@@ -1,6 +1,6 @@
 {
   "name": "pkg-rxdb-supabase",
-  "version": "1.0.401",
+  "version": "1.0.402",
   "description": "Offline support for Supabase using RxDB, an offline-first database",
   "keywords": [
     "rxdb",
@@ -62,13 +62,14 @@
     "@babel/runtime": "^7.26.10",
     "ajv": "^8.20.0",
     "fast-uri": "^3.1.9",
-    "ws": "^8.22.0",
+    "ws": "^8.23.3",
     "validator": "^13.15.35",
     "@grpc/grpc-js": "^1.14.6",
     "protobufjs": "^7.6.6",
     "@protobufjs/utf8": "^1.1.2",
-    "websocket-driver": "^0.7.5",
-    "@supabase/auth-js": "2.70.0"
+    "websocket-driver": "^0.8.3",
+    "@supabase/auth-js": "2.70.0",
+    "mongodb": "^7.10.1"
   },
   "devDependencies": {
     "@supabase/postgrest-js": "^1.19.4",
